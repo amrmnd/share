@@ -4,7 +4,7 @@ Kubernetes에 배포한 StarRocks에 Arrow Flight SQL 클라이언트로 접속�
 
 **대상 환경**
 
-- CNI: Cilium (kube-proxy replacement)
+- CNI: Cilium (kube-proxy replacement), **native routing 모드** (캡슐화 없음)
 - 외부 노출: `type: LoadBalancer`, `externalTrafficPolicy: Cluster`
 - LB IP: Cilium LB IPAM, `lbipam.cilium.io/sharing-key`로 여러 StarRocks 클러스터가 하나의 VIP를 공유하고 포트로 구분
 - VIP 광고: Cilium BGP Control Plane
@@ -57,9 +57,11 @@ StarRocks(v3.5.1+)의 Arrow Flight SQL에서는 FE가 쿼리를 계획하고, �
 
 ```
 PC → 라우터 (ECMP로 아무 노드 선택) → 노드 A (FE Pod 없음)
-   → [Cilium이 DNAT 후 노드 B로 포워딩, 터널 모드면 캡슐화]
+   → [Cilium이 DNAT + SNAT 후 노드 B로 포워딩 (native routing이므로 캡슐화 없이 라우팅)]
    → 노드 B (FE Pod) → 응답도 노드 A를 거쳐 되돌아감 (SNAT 모드)
 ```
+
+> native routing이라 캡슐화 오버헤드는 없지만, SNAT 모드에서는 **노드 하나를 더 거치는 홉과 NAT 처리**가 그대로 남아 있습니다. 이 환경에서는 이 우회 경로가 가장 큰 구조적 차이입니다.
 
 - eTP=Cluster이면 BGP가 **모든 노드에서** VIP를 광고합니다. 라우터는 백엔드가 없는 노드를 고를 수도 있습니다.
 - Cilium LB의 기본값은 `loadBalancer.mode=snat`입니다. 이 모드에서는 **요청과 응답 모두** 진입 노드를 거칩니다. 대용량 다운로드는 응답 쪽 트래픽이 대부분이라 영향이 큽니다. 응답이 진입 노드 NIC를 두 번 지나가고, 노드 간 링크도 한 번 더 사용합니다.
@@ -75,18 +77,23 @@ kubectl -n kube-system exec ds/cilium -- cilium-dbg status --verbose | \
   grep -iE "KubeProxyReplacement|Routing|Mode|MTU|Masquerading|DSR"
 ```
 
-- `Routing: Tunnel (vxlan/geneve)`인지 `Native`인지
+- `Routing`: 이 환경은 `Native`
 - LB 모드가 `SNAT`인지 `DSR`인지 `Hybrid`인지
+- `Host Routing`이 `BPF`인지 `Legacy`인지. `Legacy`면 외부 트래픽 포워딩이 커널 네트워크 스택(netfilter 포함)을 거치므로 느려집니다. 커널 요구사항을 만족하면 `bpf.hostLegacyRouting=false`로 BPF host routing을 쓰는 것이 좋습니다.
+- `Masquerading`이 `BPF`인지 `iptables`인지
 
 ---
 
-## 3. MTU 문제 (터널 모드라면 가장 의심되는 원인)
+## 3. MTU 문제 (native routing에서는 우선순위 낮음)
 
-터널(VXLAN/Geneve) 모드라면 Pod MTU는 보통 1450 정도입니다. 그런데 외부에서는 1500바이트 패킷이 들어오고, 노드 A에서 노드 B로 포워딩할 때 **캡슐화 오버헤드 때문에 MTU를 넘습니다.**
+터널(VXLAN/Geneve) 모드였다면 캡슐화 오버헤드 때문에 외부에서 들어온 1500바이트 패킷이 노드 간 포워딩에서 MTU를 넘는 문제가 대표적인 원인입니다. **이 환경은 native routing이라 캡슐화가 없으므로**, Pod MTU와 노드 MTU가 같다면 클러스터 안에서는 이 문제가 생기지 않습니다.
 
-- PMTUD(ICMP Frag Needed)가 중간 방화벽이나 라우터에서 막히면 큰 패킷이 계속 버려지고, 재전송과 타임아웃이 반복되면서 처리량이 크게 떨어집니다.
-- **"작은 쿼리는 괜찮은데 결과가 크면 극단적으로 느려진다"면 이 원인을 강하게 의심해야 합니다.**
-- 클러스터 내부 Pod는 처음부터 Pod MTU 기준으로 패킷을 만들기 때문에 이 문제가 없습니다.
+다만 다음 경우에는 여전히 확인이 필요합니다.
+
+- **PC와 클러스터 사이 경로의 MTU가 1500보다 작은 경우**: VPN, IPsec, PPPoE, GRE 구간 등. PMTUD(ICMP Frag Needed)가 중간 방화벽에서 막히면 큰 패킷이 계속 버려지고 재전송이 반복됩니다.
+- **노드 MTU와 Pod/`cilium_host` MTU가 다르게 설정된 경우**: 예를 들어 노드는 9000인데 경로 중간 장비는 1500인 경우.
+- **DSR을 Geneve dispatch로 켜는 경우**: 진입 노드에서 백엔드 노드로 가는 구간에만 캡슐화가 생겨서 이 문제가 다시 나타날 수 있습니다(8번 참고).
+- **증상**: "작은 쿼리는 괜찮은데 결과가 크면 극단적으로 느려진다"면 MTU를 의심해 봅니다.
 
 **확인할 것**
 
@@ -100,7 +107,7 @@ hubble observe --ip <PC_IP> --verdict DROPPED
 kubectl -n kube-system exec ds/cilium -- cilium-dbg monitor --type drop
 ```
 
-**해결 방법**: 라우터나 노드에서 TCP MSS clamping을 설정하거나, 언더레이 MTU를 9000(jumbo)으로 올리거나, native routing으로 바꿉니다.
+**해결 방법**: 경로 MTU가 작다면 VPN이나 경계 장비에서 TCP MSS clamping을 설정합니다.
 
 ---
 
@@ -143,19 +150,40 @@ kubectl -n kube-system exec ds/cilium -- cilium-dbg monitor --type drop
 
 ## 8. 개선 방향
 
-| 방법 | 효과 | 고려할 점 |
-|---|---|---|
-| **DSR 또는 Hybrid 모드** (`loadBalancer.mode=dsr` 또는 `hybrid`) | 응답이 백엔드 노드에서 PC로 바로 나가서 우회 경로가 사라짐 | native routing이 필요합니다. 터널 모드에서는 Geneve dispatch가 필요하고, 언더레이가 Pod 노드에서 나가는 VIP 출발 패킷을 허용해야 합니다 |
-| **native routing + MTU 정리** | 캡슐화 오버헤드와 MTU 문제 제거 | BGP로 PodCIDR을 광고해야 합니다 |
-| **eTP=Local** | 백엔드가 있는 노드에서만 VIP를 광고하므로 홉과 SNAT가 사라짐 | ⚠️ sharing key로 IP를 공유하면 서비스별 백엔드 노드가 다릅니다. /32가 노드들의 **합집합**으로 광고되면 A 서비스 트래픽이 A의 Pod가 없는 노드로 가서 **드롭될 수 있습니다.** 공유 IP와 같이 쓰기는 까다롭습니다 |
-| **MSS clamping** | 바로 적용할 수 있는 MTU 문제 회피책 | 라우터나 노드에서 설정 |
+native routing 환경이므로 **DSR/Hybrid 모드를 바로 적용할 수 있는 조건**을 갖추고 있습니다. 우선순위 순으로 정리했습니다.
+
+| 우선순위 | 방법 | 효과 | 고려할 점 |
+|---|---|---|---|
+| 1 | **Hybrid 모드** (`loadBalancer.mode=hybrid`) 또는 **DSR 모드** (`loadBalancer.mode=dsr`) | 응답이 백엔드 노드에서 PC로 바로 나가서 우회 경로와 응답 쪽 SNAT가 사라짐. 대용량 다운로드에 가장 효과가 큼 | 아래 "DSR 적용 시 확인할 것" 참고. Hybrid는 TCP에만 DSR을 쓰고 UDP는 SNAT를 쓰므로 더 무난함 |
+| 2 | **BPF host routing** (`bpf.hostLegacyRouting=false`) | 포워딩이 커널 네트워크 스택을 우회해서 노드 처리 비용 감소 | 커널 버전 요구사항 확인 |
+| 3 | **XDP 가속** (`loadBalancer.acceleration=native`) | 외부에서 들어오는 LB 트래픽을 NIC 드라이버 단계(XDP)에서 처리 | NIC 드라이버가 native XDP를 지원해야 함. DSR/Hybrid와 같이 쓰는 것이 일반적 |
+| 4 | **BBR** (`bandwidthManager.enabled=true`, `bandwidthManager.bbr=true`) | RTT가 긴 외부 구간의 처리량 개선 | 커널 5.18 이상 |
+| 5 | **eTP=Local** | 백엔드가 있는 노드에서만 VIP를 광고하므로 홉과 SNAT가 사라짐 | ⚠️ sharing key로 IP를 공유하면 서비스별 백엔드 노드가 다릅니다. /32가 노드들의 **합집합**으로 광고되면 A 서비스 트래픽이 A의 Pod가 없는 노드로 가서 **드롭될 수 있습니다.** 공유 IP 구조에서는 DSR/Hybrid가 더 현실적입니다 |
+
+### DSR 적용 시 확인할 것
+
+- **Dispatch 방식** (`loadBalancer.dsrDispatch`)
+  - `opt`(기본값): 서비스 정보를 IPv4 옵션 / IPv6 확장 헤더에 실어 백엔드 노드로 보냅니다. 캡슐화가 없어서 MTU 문제는 없지만, **IP 옵션이 붙은 패킷을 버리거나 느린 경로(slow path)로 처리하는 스위치/라우터/방화벽**이 노드 사이에 있으면 문제가 됩니다. 노드 간 구간이 같은 L2/L3 패브릭이라면 보통 괜찮습니다.
+  - `geneve`: 진입 노드에서 백엔드 노드까지만 Geneve로 캡슐화합니다. IP 옵션 문제는 피할 수 있지만 그 구간에 캡슐화 오버헤드가 생기므로 **MTU/MSS를 맞춰야 합니다**(3번 참고). 지원 여부는 사용 중인 Cilium 버전 문서를 확인합니다.
+- **소스가 VIP인 응답 패킷 허용**: DSR에서는 백엔드 노드가 `src=VIP`인 응답을 PC로 직접 보냅니다. ToR/라우터의 **uRPF(strict)**, 방화벽의 상태 기반 검사(SYN은 노드 A로, 응답은 노드 B에서 나가는 비대칭 경로), anti-spoofing ACL에서 이 패킷이 막히지 않는지 확인합니다. eTP=Cluster에서는 모든 노드가 VIP를 광고하므로 uRPF는 보통 통과하지만, 경계 방화벽이 비대칭 경로를 허용하는지가 더 흔한 걸림돌입니다.
+- **클라이언트 IP 보존**: DSR/Hybrid에서는 FE Pod에 실제 PC IP가 보입니다. NetworkPolicy나 StarRocks 쪽 IP 화이트리스트가 있다면 규칙을 다시 확인합니다.
+- **적용 방법**: Cilium agent를 재시작해야 하고 기존 연결이 끊길 수 있으므로 점검 시간에 적용합니다.
+
+```bash
+helm upgrade cilium cilium/cilium -n kube-system --reuse-values \
+  --set loadBalancer.mode=hybrid \
+  --set loadBalancer.dsrDispatch=opt
+kubectl -n kube-system rollout restart ds/cilium
+kubectl -n kube-system exec ds/cilium -- cilium-dbg status --verbose | grep -iA3 "KubeProxyReplacement"
+```
 
 ---
 
 ## 9. 원인 좁히기 순서
 
-1. `cilium-dbg status`로 routing 모드, LB 모드, MTU를 확인합니다.
-2. 외부 PC에서 DF ping으로 MTU를 테스트하고, `hubble observe --verdict DROPPED`로 드롭을 확인합니다.
+1. `cilium-dbg status`로 LB 모드(SNAT/DSR/Hybrid), Host Routing(BPF/Legacy), Masquerading 방식을 확인합니다. native routing에서 SNAT + Legacy routing이라면 이것부터 개선합니다.
+2. 라우터에서 VIP의 ECMP next-hop을 확인하고, 외부 PC 트래픽이 FE Pod가 없는 노드로 들어오는지 `hubble observe --ip <PC_IP>`로 경로를 확인합니다. 같은 명령에 `--verdict DROPPED`를 붙여 드롭도 확인합니다.
+   - PC와 클러스터 사이에 VPN 같은 구간이 있다면 DF ping으로 경로 MTU도 확인합니다.
 3. **두 단계로 나눠 시간을 측정합니다.** `GetFlightInfo`(계획)가 느리면 RTT, DNS, 타임아웃 문제이고, `DoGet`(전송)이 느리면 대역폭, 프록시, 흐름 제어 문제입니다.
 4. 외부 PC에서 같은 VIP로 `iperf3`를 돌려 봅니다(같은 sharing key로 테스트용 Service 추가). 결과가 Flight 처리량과 비슷하면 네트워크 문제이고, iperf3가 훨씬 빠르면 FE 프록시나 StarRocks 쪽 문제입니다.
 5. 클러스터 내부에서도 **외부 경로와 같은 조건**(FE 프록시 켜기)으로 측정해서 FE 프록시 자체의 오버헤드를 분리합니다. FE Pod의 CPU, 네트워크, GC 지표를 같이 봅니다.
