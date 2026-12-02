@@ -9,6 +9,7 @@ Kubernetes 인프라 작업 중에 만든 문서, 매니페스트, 참고 자료
 | [Keycloak 멀티 클러스터 구축 작업 계획서](docs/Keycloak%20멀티%20클러스터%20구축%20작업%20계획서.md) | 2사이트 Active-Passive Keycloak 구축 계획 (CNPG + PgBouncer, External Infinispan, OLM) |
 | [Unlimited-OCR-2 Kubernetes 배포 가이드](docs/Unlimited-OCR-2%20Kubernetes%20배포%20가이드.md) | Unlimited-OCR-2 모델의 Kubernetes 배포 절차 |
 | [리눅스 에페머럴 포트 관리 및 커널 최적화 가이드](docs/network.md) | 에페머럴 포트 고갈 모니터링과 커널 파라미터 튜닝 |
+| [StarRocks Arrow Flight 외부 접속 성능 분석](docs/StarRocks%20Arrow%20Flight%20외부%20접속%20성능%20분석.md) | Cilium + BGP 환경에서 클러스터 외부 Arrow Flight 클라이언트가 느린 원인과 점검 방법 |
 
 ## Kubernetes 매니페스트 (`k8s/`)
 
